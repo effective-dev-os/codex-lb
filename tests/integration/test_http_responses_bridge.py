@@ -19148,3 +19148,105 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+class _CapacityEvidenceUpstream(_FakeBridgeUpstreamWebSocket):
+    def __init__(self, case: str) -> None:
+        super().__init__()
+        self.case = case
+
+    async def send_text(self, text: str) -> None:
+        if self.case == "anchor" and not self.sent_text:
+            await super().send_text(text)
+            return
+        self.sent_text.append(text)
+        if self.case == "unknown-close":
+            await self._messages.put(_FakeUpstreamMessage("close", close_code=1000))
+            return
+        error_event = {
+            "type": "error",
+            "status": 503,
+            "error": {
+                "type": "server_error",
+                "code": "model_at_capacity",
+                "message": "The requested model is busy.",
+            },
+        }
+        if self.case == "capacity-retry":
+            error_event["error"]["message"] = "Selected model is at capacity. Please try a different model."
+        elif self.case == "generic-503":
+            error_event["error"]["code"] = "upstream_error"
+        elif self.case in {"quota", "quota-then-capacity"}:
+            error_event["status"] = 429
+            error_event["error"]["code"] = "usage_limit_reached"
+        elif self.case == "usage":
+            error_event["usage"] = {"input_tokens": 4}
+        elif self.case == "accepted":
+            created = {"type": "response.created", "response": {"id": "resp_capacity", "status": "in_progress"}}
+            await self._messages.put(_FakeUpstreamMessage("text", text=json.dumps(created)))
+        await self._messages.put(_FakeUpstreamMessage("text", text=json.dumps(error_event)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_attempts", "expect_attestation"),
+    [
+        ("capacity", 503, 1, True),
+        ("capacity-retry", 503, 2, True),
+        ("collected", 503, 1, True),
+        ("generic-503", 503, 1, False),
+        ("quota", 429, 2, False),
+        ("quota-then-capacity", 503, 2, False),
+        ("usage", 503, 1, False),
+        ("accepted", 200, 2, False),
+        ("unknown-close", 503, 2, False),
+        ("anchor", 503, 2, False),
+        ("session", 503, 1, False),
+    ],
+)
+async def test_v1_responses_capacity_before_create_evidence(
+    async_client,
+    monkeypatch,
+    case,
+    expected_status,
+    expected_attempts,
+    expect_attestation,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS", 0.01)
+    account_ids = [
+        await _import_account(async_client, f"acc_capacity_evidence_{i}", f"capacity-evidence-{i}@example.com")
+        for i in range(2)
+    ]
+    account_a, account_b = [await _get_account(account_id) for account_id in account_ids]
+    retry_case = "capacity" if case in {"accepted", "unknown-close", "quota-then-capacity"} else case
+    upstreams = [_CapacityEvidenceUpstream(case), _CapacityEvidenceUpstream(retry_case)]
+    _install_two_account_bridge_failover(
+        monkeypatch,
+        first_account=account_a,
+        second_account=account_b,
+        upstreams=list(upstreams),
+    )
+
+    body = {"model": "gpt-5.1", "input": "Return exactly OK.", "stream": case != "collected"}
+    if case == "anchor":
+        seed = await async_client.post("/v1/responses", json={**body, "prompt_cache_key": "anchor-evidence"})
+        assert seed.status_code == 200
+        assert "x-eff-codex-fallback-safe" not in seed.headers
+        response_id = "resp_bridge_1"
+        assert response_id in seed.text
+        body.update(previous_response_id=response_id, prompt_cache_key="anchor-evidence")
+    response = await async_client.post(
+        "/v1/responses",
+        json=body,
+        headers={"x-codex-session-id": "capacity-evidence"} if case == "session" else None,
+    )
+
+    assert response.status_code == expected_status
+    assert sum(len(upstream.sent_text) for upstream in upstreams) == expected_attempts
+    assert response.headers.get("x-eff-codex-fallback-safe") == (
+        "capacity-before-create" if expect_attestation else None
+    )
+    if case == "anchor":
+        sent = [json.loads(frame) for upstream in upstreams for frame in upstream.sent_text]
+        assert sent[-1]["previous_response_id"] == body["previous_response_id"]

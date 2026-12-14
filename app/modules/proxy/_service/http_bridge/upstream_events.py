@@ -1025,6 +1025,62 @@ def _relinquish_http_bridge_capacity_wait_ownership(
         claimed_terminal_request_states.append(request_state)
 
 
+def _record_precreate_model_capacity_rejection(
+    request_state: _WebSocketRequestState,
+    payload: dict[str, JsonValue] | None,
+    response_id: str | None,
+) -> None:
+    attempt = request_state.response_create_attempt
+    if (
+        not request_state.model_capacity_switch_allowed
+        or not request_state.propagate_http_errors
+        or not request_state.awaiting_response_created
+        or request_state.previous_response_id is not None
+        or request_state.proxy_injected_previous_response_id
+        or request_state.response_id is not None
+        or request_state.replay_downstream_response_id is not None
+        or request_state.operation_replay
+        or request_state.recovery_attempt_fingerprint is not None
+        or request_state.latency_response_created_ms is not None
+        or request_state.response_event_count
+        or request_state.upstream_model_output_seen
+        or request_state.downstream_visible
+        or request_state.draining_until_terminal
+        or attempt is None
+        or attempt.disarmed
+        or attempt.non_terminal_response_observed
+        or response_id is not None
+        or payload is None
+        or payload.get("type") != "error"
+        or any(payload.get(field) is not None for field in ("response", "response_id", "output", "usage"))
+    ):
+        return
+    status = _http_error_status_from_payload(payload)
+    error = payload.get("error")
+    if (
+        status is None
+        or status not in {429, 503}
+        or not isinstance(error, dict)
+        or error.get("type") != "server_error"
+        or any(error.get(field) is not None for field in ("resets_at", "resets_in_seconds", "usage", "output"))
+    ):
+        return
+    code = error.get("code")
+    message = error.get("message")
+    if not isinstance(code, str) or not (
+        code == "model_at_capacity"
+        or (
+            code in {"server_is_overloaded", "overloaded_error"}
+            and isinstance(message, str)
+            and is_upstream_model_capacity_error(message)
+        )
+    ):
+        return
+    prior = request_state.model_capacity_rejection
+    if attempt.ordinal == (prior[0] if prior is not None else 0) + 1:
+        request_state.model_capacity_rejection = (attempt.ordinal, status, code)
+
+
 async def _wait_before_http_bridge_model_capacity_retry(
     request_state: _WebSocketRequestState | None,
     *,
@@ -2726,6 +2782,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             pending_request_count = len(session.pending_requests)
 
             if matched_request_state is not None:
+                if event_type == "error" and pending_request_count == 1 and session.last_completed_response_id is None:
+                    _record_precreate_model_capacity_rejection(matched_request_state, payload, response_id)
                 # The deferred reasoning prelude intentionally skips ordinary
                 # response-event accounting below, but it still proves that the
                 # physical response.create received an upstream response. Publish

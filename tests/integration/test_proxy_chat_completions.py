@@ -756,3 +756,59 @@ async def test_v1_chat_completions_stream_include_usage(async_client, monkeypatc
     assert chunks[-2]["usage"] is None
     assert chunks[-1]["choices"] == []
     assert chunks[-1]["usage"]["total_tokens"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/chat/completions/"])
+@pytest.mark.parametrize("terminal", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize("delta", [None, "Ter", "Terminal answer"])
+async def test_v1_chat_completions_non_stream_terminal_output(async_client, monkeypatch, path, terminal, delta):
+    auth_json = _make_auth_json("acc_terminal_output", "terminal-output@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    )
+    assert imported.status_code == 200
+    observed_stream = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        observed_stream.append(payload.stream)
+        if delta is not None:
+            yield "data: " + json.dumps({"type": "response.output_text.delta", "delta": delta}) + "\n\n"
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "type": terminal,
+                    "response": {
+                        "id": "resp_route_terminal_output",
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Terminal answer"}],
+                            }
+                        ],
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+                    },
+                }
+            )
+            + "\n\n"
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        path,
+        json={
+            "model": "gpt-5.2",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+        },
+    )
+    assert response.status_code == 200
+    assert observed_stream == [True]
+    body = response.json()
+    assert body["id"] == "resp_route_terminal_output"
+    assert body["choices"][0]["message"]["content"] == "Terminal answer"
+    assert body["choices"][0]["finish_reason"] == ("length" if terminal == "response.incomplete" else "stop")
+    assert body["usage"]["total_tokens"] == 7

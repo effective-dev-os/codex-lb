@@ -1071,3 +1071,123 @@ async def test_collect_completion_preserves_provider_response_id():
     completion = await collect_chat_completion(source(), model="gpt-5.2")
     assert isinstance(completion, ChatCompletion)
     assert completion.id == "provider_valid_response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize("delta", [None, "Hel", "Hello world"])
+async def test_collect_completion_terminal_output_replaces_text_deltas(terminal, delta):
+    async def source():
+        if delta is not None:
+            yield "data: " + json.dumps({"type": "response.output_text.delta", "delta": delta}) + "\n\n"
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "type": terminal,
+                    "response": {
+                        "id": "resp_terminal_text",
+                        "output": [
+                            {"type": "reasoning", "content": [{"type": "output_text", "text": "private"}]},
+                            {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "output_text", "text": "foreign"}],
+                            },
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "output_text", "text": "Hello"},
+                                    {"type": "refusal", "refusal": "ignored"},
+                                ],
+                            },
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": " world"}],
+                            },
+                        ],
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+                    },
+                }
+            )
+            + "\n\n"
+        )
+
+    completion = await collect_chat_completion(source(), model="gpt-5.2")
+    assert isinstance(completion, ChatCompletion)
+    assert completion.choices[0].message.content == "Hello world"
+    assert completion.choices[0].finish_reason == ("length" if terminal == "response.incomplete" else "stop")
+    assert completion.id == "resp_terminal_text"
+    assert completion.usage is not None
+    assert completion.usage.total_tokens == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    [
+        None,
+        [],
+        [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}],
+        [{"type": "reasoning", "content": [{"type": "output_text", "text": "private"}]}],
+        [{"type": "message", "role": "user", "content": [{"type": "output_text", "text": "foreign"}]}],
+        [{"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}],
+        [None, "invalid", {"type": "message", "role": "assistant", "content": "invalid"}],
+    ],
+)
+@pytest.mark.parametrize("delta", [None, "fallback"])
+async def test_collect_completion_terminal_output_without_text_retains_deltas(output, delta):
+    async def source():
+        if delta is not None:
+            yield "data: " + json.dumps({"type": "response.output_text.delta", "delta": delta}) + "\n\n"
+        yield "data: " + json.dumps({"type": "response.completed", "response": {"output": output}}) + "\n\n"
+
+    completion = await collect_chat_completion(source(), model="gpt-5.2")
+    assert isinstance(completion, ChatCompletion)
+    assert completion.choices[0].message.content == (delta or "")
+
+
+@pytest.mark.asyncio
+async def test_collect_completion_terminal_output_preserves_tools_and_refusal():
+    async def source():
+        yield 'data: {"type":"response.refusal.delta","delta":"refusal"}\n\n'
+        yield (
+            'data: {"type":"response.output_tool_call.delta","call_id":"call_terminal",'
+            '"name":"lookup","arguments":"{}"}\n\n'
+        )
+        yield (
+            'data: {"type":"response.incomplete","response":{"output":[{"type":"message",'
+            '"role":"assistant","content":[{"type":"output_text","text":"answer"}]}],'
+            '"incomplete_details":{"reason":"max_output_tokens"}}}\n\n'
+        )
+
+    completion = await collect_chat_completion(source(), model="gpt-5.2")
+    assert isinstance(completion, ChatCompletion)
+    choice = completion.choices[0]
+    assert choice.finish_reason == "tool_calls"
+    assert choice.message.content == "answer"
+    assert choice.message.refusal == "refusal"
+    assert choice.message.tool_calls is not None
+    assert choice.message.tool_calls[0].id == "call_terminal"
+    assert _tool_call_args(choice.message.tool_calls[0]) == "{}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_first", [True, False])
+async def test_collect_completion_terminal_output_cannot_override_error(error_first):
+    terminal = (
+        'data: {"type":"response.completed","response":{"output":[{"type":"message",'
+        '"role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}}\n\n'
+    )
+    error = 'data: {"type":"error","error":{"message":"failed","type":"server_error","code":"upstream_error"}}\n\n'
+
+    async def source():
+        for line in [error, terminal] if error_first else [terminal, error]:
+            yield line
+
+    result = await collect_chat_completion(source(), model="gpt-5.2")
+    assert isinstance(result, OpenAIErrorEnvelope)
+    assert result.error.code == "upstream_error"

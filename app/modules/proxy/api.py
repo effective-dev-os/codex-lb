@@ -6910,7 +6910,11 @@ async def _collect_responses(
             request,
             status_code,
             error.model_dump(mode="json", exclude_none=True),
-            headers={**captured_turn_state_headers, **rate_limit_headers},
+            headers={
+                **captured_turn_state_headers,
+                **rate_limit_headers,
+                **_precreate_model_capacity_headers(request, exc, status_code),
+            },
         )
     except BaseException:
         if _responses_origin_may_release_reservation(
@@ -8296,6 +8300,21 @@ async def _stream_response_error_events(
         yield retry_hint + format_sse_event(failed_event)
 
 
+def _precreate_model_capacity_headers(
+    request: Request,
+    error: ProxyResponseError,
+    status_code: int,
+) -> dict[str, str]:
+    if (
+        request.method == "POST"
+        and request.url.path == "/v1/responses"
+        and error.precreate_model_capacity
+        and status_code == error.status_code
+    ):
+        return {"x-eff-codex-fallback-safe": "capacity-before-create"}
+    return {}
+
+
 def _stream_startup_error_response(
     request: Request,
     error: ProxyResponseError | OpenAIErrorEnvelopeModel,
@@ -8308,7 +8327,7 @@ def _stream_startup_error_response(
             envelope,
             default_status=error.status_code,
         )
-        startup_headers = dict(headers)
+        startup_headers = {**headers, **_precreate_model_capacity_headers(request, error, status_code)}
         retry_after_header = _safe_retry_after_header(
             {"Retry-After": error.retry_after_header} if error.retry_after_header is not None else None
         )

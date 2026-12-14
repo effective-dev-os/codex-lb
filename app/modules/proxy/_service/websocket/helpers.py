@@ -1940,6 +1940,10 @@ def _match_websocket_request_state_for_anonymous_event(
         ]
         if len(created_requests) == 1:
             return created_requests[0]
+        if created_requests:
+            # Multiple created owners make anonymous output ambiguous, even
+            # when only one sibling is unresolved or still visible.
+            return None
 
     visible_requests = [
         request_state for request_state in pending_requests if _http_bridge_request_counts_against_queue(request_state)

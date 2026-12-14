@@ -1494,6 +1494,56 @@ async def test_http_bridge_pipelined_sibling_does_not_receive_created_response_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_draining", [False, True])
+@pytest.mark.parametrize("output_text", [_PIPELINED_OUTPUT_ITEM_ADDED, _PIPELINED_TEXT_DELTA])
+async def test_http_bridge_ambiguous_created_output_never_reaches_waiting_sibling(
+    first_draining: bool,
+    output_text: str,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, contextlib.nullcontext()))
+    first_request = _make_request_state(
+        "req-first-created",
+        response_id="resp-first-created",
+        awaiting_response_created=False,
+        event_queue=None if first_draining else asyncio.Queue(),
+    )
+    first_request.draining_until_terminal = first_draining
+    second_request = _make_request_state(
+        "req-second-created",
+        response_id="resp-second-created",
+        awaiting_response_created=False,
+        event_queue=asyncio.Queue(),
+    )
+    waiting_request = _make_request_state(
+        "req-waiting-created",
+        response_id=None,
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+    )
+    requests = [first_request, second_request, waiting_request]
+    session = _make_http_bridge_session(deque(requests), queued_request_count=3 - int(first_draining))
+
+    await service._process_http_bridge_upstream_text(session, output_text)
+
+    for request_state in requests:
+        if request_state.event_queue is not None:
+            assert request_state.event_queue.empty()
+        assert request_state.response_event_count == 0
+        assert not request_state.downstream_visible
+    assert list(session.pending_requests) == requests
+    assert session.unmatched_upstream_liveness_count == 1
+
+    # A proven response ID still delivers during the same overlap.
+    identified_payload = json.loads(_PIPELINED_TEXT_DELTA)
+    identified_payload["response_id"] = second_request.response_id
+    await service._process_http_bridge_upstream_text(session, json.dumps(identified_payload))
+    assert _queued_event_types(second_request.event_queue) == ["response.output_text.delta"]
+    assert second_request.response_event_count == 1
+    assert waiting_request.event_queue is not None
+    assert waiting_request.event_queue.empty()
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_pipelined_sibling_still_owns_anonymous_error() -> None:
     """An anonymous error frame keeps targeting the request whose response.create is
     still unacknowledged; the created response is untouched."""

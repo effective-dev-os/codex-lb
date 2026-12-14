@@ -1032,6 +1032,9 @@ class _WebSocketRequestState:
     response_create_sent_at: float | None = None
     response_create_attempt_count: int = 0
     response_create_attempt: _HTTPBridgeResponseCreateAttempt | None = None
+    model_capacity_switch_allowed: bool = False
+    # The last consecutively rejected physical create, with its typed error.
+    model_capacity_rejection: tuple[int, int, str] | None = None
     bridge_queue_wait_started_at: float | None = None
     # Monotonic deadline of the original bridge request budget. Retry and
     # recovery paths re-prepare request states with a fresh started_at, so

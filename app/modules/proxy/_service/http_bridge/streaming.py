@@ -1483,6 +1483,7 @@ class _HTTPBridgeStreamingMixin:
             forwarded_request,
             forwarded_original_request_unanchored,
         )
+        model_capacity_has_no_durable_owner = False
         if legacy_anchor_lookup is not None:
             durable_lookup = legacy_anchor_lookup
         else:
@@ -1497,6 +1498,7 @@ class _HTTPBridgeStreamingMixin:
                     session_header=durable_session_header_alias,
                     previous_response_id=payload.previous_response_id,
                 )
+                model_capacity_has_no_durable_owner = durable_lookup is None
             except ProxyResponseError:
                 # Conflicting durable aliases are a continuity decision, not a
                 # metadata outage. Never soften that fail-closed result into a
@@ -3369,6 +3371,16 @@ class _HTTPBridgeStreamingMixin:
                 request_state.fresh_upstream_request_text = client_full_resend_fresh_upstream_request_text
                 request_state.fresh_upstream_request_is_retry_safe = True
         initial_handoff_session = session
+        request_state.model_capacity_switch_allowed = (
+            model_capacity_has_no_durable_owner
+            and not forwarded_request
+            and request_state.request_stage == "first_turn"
+            and session.key.strength == "soft"
+            and session.last_completed_response_id is None
+            and request_state.previous_response_id is None
+            and not file_required_preferred_account
+            and _http_bridge_payload_is_account_neutral_fresh_replay(payload)
+        )
         initial_handoff_scope_id = ensure_request_scope_id() if original_request_unanchored else None
         if initial_handoff_scope_id is not None:
             _reserve_http_bridge_unanchored_handoff(
@@ -5300,9 +5312,16 @@ class _HTTPBridgeStreamingMixin:
                                 PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
                             ),
                         )
+                    error_envelope = _openai_error_envelope_from_response_failed_payload(block_payload)
                     raise ProxyResponseError(
                         request_state.error_http_status_override,
-                        _openai_error_envelope_from_response_failed_payload(block_payload),
+                        error_envelope,
+                        precreate_model_capacity=request_state.model_capacity_rejection
+                        == (
+                            request_state.response_create_attempt_count,
+                            request_state.error_http_status_override,
+                            error_envelope["error"].get("code"),
+                        ),
                     )
                 # Carry the parsed payload so the API-layer normalizers reuse
                 # it instead of parsing the same block again.
